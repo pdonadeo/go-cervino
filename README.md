@@ -61,7 +61,7 @@ Optional flags:
 
 ## Install with go install
 
-You can install go-cervino directly from source using the Go toolchain (Go 1.21 or newer):
+You can install go-cervino directly from source using the Go toolchain (Go 1.26 or newer):
 
 ```bash
 go install github.com/pdonadeo/go-cervino@latest
