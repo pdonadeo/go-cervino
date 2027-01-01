@@ -304,8 +304,9 @@ func testProvider() ProviderConfiguration {
 
 // startClient runs runIMAPClient against s with a fake notifier and short
 // delays. The client is stopped, and the globals restored, when the test ends:
-// for this reason tests using it must not be parallel.
-func startClient(t *testing.T, s *testServer, conf ProviderConfiguration) *fakeNotifier {
+// for this reason tests using it must not be parallel. Each setup function runs
+// just before the client starts, and can change the globals further.
+func startClient(t *testing.T, s *testServer, conf ProviderConfiguration, setup ...func()) *fakeNotifier {
 	t.Helper()
 	notifier := &fakeNotifier{}
 
@@ -316,6 +317,9 @@ func startClient(t *testing.T, s *testServer, conf ProviderConfiguration) *fakeN
 	reconnectDelay = 20 * time.Millisecond
 	imapKeepAlive = 200 * time.Millisecond
 	seenStatus, notifications = NewSeenStatus(), NewNotifications()
+	for _, f := range setup {
+		f()
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

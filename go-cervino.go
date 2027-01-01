@@ -881,6 +881,15 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				})
 				return
 
+			case <-c.LoggedOut():
+				// go-imap does not close the updates channel when the
+				// connection drops, so it must be watched separately.
+				log.Warnf("%s: connection closed by the server", conf.Label)
+				// The error is expected; what matters is that IDLE is over
+				// before the client is used again.
+				_ = stopIdle()
+				break loop
+
 			case update, ok := <-updates:
 				if !ok {
 					break loop

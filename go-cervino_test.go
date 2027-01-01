@@ -64,6 +64,19 @@ func TestMailReceivedWhileDisconnectedIsNotified(t *testing.T) {
 	}
 }
 
+// A connection closed by the server must be noticed right away, not at the next
+// keep-alive.
+func TestDroppedConnectionIsNoticedImmediately(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "before")
+	notifier := startClient(t, s, testProvider(), func() { imapKeepAlive = time.Hour })
+	notifier.waitShown(t, "before")
+
+	dials := s.dials.Load()
+	s.goOffline()
+	waitFor(t, "a reconnection attempt", func() bool { return s.dials.Load() > dials })
+}
+
 func TestNotificationIsClosedWhenMailDisappears(t *testing.T) {
 	s := newTestServer(t)
 	s.deliver(t, "short-lived")
