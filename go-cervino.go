@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -126,19 +127,10 @@ func (s *SeenStatus) markSeen(label string, uids []uint32) {
 		s.seen[label][u] = struct{}{}
 	}
 
-	// Simple cleanup: if we exceed max UIDs, remove half of them (oldest UIDs)
+	// Simple cleanup: if we exceed max UIDs, remove half of them, starting from
+	// the oldest. UIDs are assigned in ascending order.
 	if len(s.seen[label]) > MaxSeenUIDs {
-		var toRemove []uint32
-		count := 0
-		target := MaxSeenUIDs / 2
-		for uid := range s.seen[label] {
-			if count >= target {
-				break
-			}
-			toRemove = append(toRemove, uid)
-			count++
-		}
-		for _, uid := range toRemove {
+		for _, uid := range slices.Sorted(maps.Keys(s.seen[label]))[:MaxSeenUIDs/2] {
 			delete(s.seen[label], uid)
 		}
 	}

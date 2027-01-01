@@ -262,6 +262,24 @@ func TestSeenStatusIsPerLabel(t *testing.T) {
 	}
 }
 
+func TestSeenStatusForgetsOldestUIDs(t *testing.T) {
+	uids := make([]uint32, MaxSeenUIDs+1)
+	for i := range uids {
+		uids[i] = uint32(i + 1)
+	}
+	s := NewSeenStatus()
+	s.markSeen("a", uids)
+
+	if got, want := len(s.getSeenByLabel("a")), len(uids)-MaxSeenUIDs/2; got != want {
+		t.Errorf("%d UIDs left, want %d", got, want)
+	}
+	for _, uid := range uids {
+		if got, want := s.isSeen("a", uid), uid > MaxSeenUIDs/2; got != want {
+			t.Fatalf("isSeen(%d) = %v, want %v", uid, got, want)
+		}
+	}
+}
+
 func TestWithTimeout(t *testing.T) {
 	errTest := errors.New("test")
 	if err := withTimeout(testTimeout, func() error { return errTest }); !errors.Is(err, errTest) {
