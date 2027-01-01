@@ -124,6 +124,25 @@ func TestLoginFailureIsNotifiedOnce(t *testing.T) {
 	waitFor(t, "the notification to be closed", func() bool { return notifier.isClosed(shown[0].id) })
 }
 
+// A mailbox that cannot be selected must not cause a busy loop of logins, nor
+// leave a connection open for each attempt.
+func TestSelectFailureIsRetriedAfterADelay(t *testing.T) {
+	s := newTestServer(t)
+	conf := testProvider()
+	conf.Mailbox = "no such mailbox"
+	startClient(t, s, conf)
+	waitFor(t, "the first retry", func() bool { return s.dials.Load() >= 2 })
+
+	before := s.dials.Load()
+	time.Sleep(10 * reconnectDelay)
+	if got := s.dials.Load() - before; got > 11 {
+		t.Errorf("got %d connection attempts in 10 reconnect delays", got)
+	}
+	if got := s.openConns(); got > 2 {
+		t.Errorf("%d connections are still open", got)
+	}
+}
+
 func TestSeenStatusIsPerLabel(t *testing.T) {
 	s := NewSeenStatus()
 	s.markSeen("a", []uint32{1, 2})

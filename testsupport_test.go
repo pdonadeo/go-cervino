@@ -164,6 +164,13 @@ func (s *testServer) goOffline() {
 	s.srv.ForEachConn(func(c server.Conn) { _ = c.Close() })
 }
 
+// openConns returns the number of connections currently open.
+func (s *testServer) openConns() int {
+	n := 0
+	s.srv.ForEachConn(func(server.Conn) { n++ })
+	return n
+}
+
 func (s *testServer) goOnline() { s.offline.Store(false) }
 
 func (s *testServer) memoryMailbox(name string) *memory.Mailbox {

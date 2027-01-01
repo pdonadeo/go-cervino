@@ -857,6 +857,8 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 		inboxStatus, err := c.Select(conf.Mailbox, false)
 		if err != nil {
 			log.Errorf("%s: select mailbox error: %v", conf.Label, err)
+			_ = c.Logout()
+			time.Sleep(reconnectDelay)
 			continue
 		}
 		printMailboxStatus(log, "Mailbox selected", conf, inboxStatus)
