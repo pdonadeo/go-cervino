@@ -117,6 +117,66 @@ func TestTrashAction(t *testing.T) {
 	}
 }
 
+func TestActionWorksAfterReconnection(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "before")
+	notifier := startClient(t, s, testProvider())
+	old := notifier.waitShown(t, "before")
+
+	s.goOffline()
+	s.deliver(t, "after")
+	s.goOnline()
+	notifier.waitShown(t, "after")
+
+	old.onAction(string(ActionMarkAsRead))
+	waitFor(t, "the message to be marked as read", func() bool {
+		return slices.Contains(s.messages("INBOX")[0], imap.SeenFlag)
+	})
+}
+
+// The click on a notification can be what reveals that the connection is dead,
+// for example after a suspend: the action must be carried out anyway.
+func TestActionOnDeadConnectionIsRetried(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "message")
+	notifier := startClient(t, s, testProvider(), func() {
+		imapKeepAlive = time.Hour
+		idleStopTimeout = 50 * time.Millisecond
+	})
+	n := notifier.waitShown(t, "message")
+
+	s.freeze()
+	n.onAction(string(ActionMarkAsRead))
+	waitFor(t, "the message to be marked as read", func() bool {
+		return slices.Contains(s.messages("INBOX")[0], imap.SeenFlag)
+	})
+}
+
+// When UIDVALIDITY changes, old UIDs may identify other messages: acting on
+// them could trash the wrong mail.
+func TestActionIsDroppedWhenUIDValidityChanges(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "before")
+	notifier := startClient(t, s, testProvider())
+	old := notifier.waitShown(t, "before")
+
+	s.goOffline()
+	s.uidValidity.Store(2)
+	s.deliver(t, "after")
+	s.goOnline()
+	current := notifier.waitShown(t, "after")
+
+	old.onAction(string(ActionTrash))
+	current.onAction(string(ActionMarkAsRead))
+	waitFor(t, "the second message to be marked as read", func() bool {
+		inbox := s.messages("INBOX")
+		return slices.Contains(inbox[len(inbox)-1], imap.SeenFlag)
+	})
+	if got := len(s.messages("Trash")); got != 0 {
+		t.Errorf("got %d messages in Trash, want 0", got)
+	}
+}
+
 // A failing login is retried continuously, but notified only once; the
 // notification goes away as soon as a login succeeds.
 func TestLoginFailureIsNotifiedOnce(t *testing.T) {

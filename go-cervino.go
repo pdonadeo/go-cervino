@@ -100,8 +100,9 @@ const (
 )
 
 type Action struct {
-	Key ActionEnum
-	UID uint32
+	Key         ActionEnum
+	UID         uint32
+	UIDValidity uint32 // UIDVALIDITY of the mailbox when UID was obtained
 }
 
 type SeenStatus struct {
@@ -219,10 +220,11 @@ const (
 // and a fake notifier, without waiting for the real delays. The program itself
 // never changes them.
 var (
-	dialIMAP       = func(addr string) (*client.Client, error) { return client.DialTLS(addr, nil) }
-	getNotifier    = func() (desktopNotifier, error) { return SharedNotifier() }
-	reconnectDelay = ReconnectDelay
-	imapKeepAlive  = IMAPKeepAlive
+	dialIMAP        = func(addr string) (*client.Client, error) { return client.DialTLS(addr, nil) }
+	getNotifier     = func() (desktopNotifier, error) { return SharedNotifier() }
+	reconnectDelay  = ReconnectDelay
+	imapKeepAlive   = IMAPKeepAlive
+	idleStopTimeout = IdleStopTimeout
 )
 
 // debug flags set from main
@@ -609,6 +611,7 @@ func notifyNewUIDs(
 	providerConf ProviderConfiguration,
 	imapClientConf IMAPClient,
 	msgs []*imap.Message,
+	uidValidity uint32,
 	actionsChan chan Action,
 ) {
 	var newly []uint32
@@ -690,7 +693,7 @@ func notifyNewUIDs(
 			actions,
 			timeout,
 			func(action string) {
-				actionsChan <- Action{Key: ActionEnum(action), UID: uid}
+				actionsChan <- Action{Key: ActionEnum(action), UID: uid, UIDValidity: uidValidity}
 			},
 		)
 		if err == nil {
@@ -739,7 +742,7 @@ func startIdle(c *client.Client) func() error {
 	go func() { doneIdle <- c.Idle(stopIdle, nil) }()
 
 	return func() error {
-		return withTimeout(IdleStopTimeout, func() error {
+		return withTimeout(idleStopTimeout, func() error {
 			close(stopIdle)
 			return <-doneIdle
 		})
@@ -774,6 +777,11 @@ func printMessages(log *zap.SugaredLogger, conf ProviderConfiguration, messages 
 func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderConfiguration, imapClientConf IMAPClient) {
 	keepAlive := imapKeepAlive
 	var loginErr loginErrorState
+
+	// A channel for actions from notifications. It outlives the single
+	// connection, because so do the notifications.
+	actionsChan := make(chan Action, 1024)
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -864,9 +872,6 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 		printMailboxStatus(log, "Mailbox selected", conf, inboxStatus)
 		stopIdle := startIdle(c)
 
-		// A channel for actions from notifications
-		actionsChan := make(chan Action, 1024)
-
 	loop:
 		for {
 			select {
@@ -918,7 +923,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 						log.Errorf("%s: fetch by uid error: %v", conf.Label, err)
 						break loop
 					}
-					notifyNewUIDs(log, conf, imapClientConf, msgs, actionsChan)
+					notifyNewUIDs(log, conf, imapClientConf, msgs, inboxStatus.UidValidity, actionsChan)
 
 				case *client.ExpungeUpdate:
 					log.Debugf("%s: expunge update: %d", conf.Label, update.SeqNum)
@@ -954,7 +959,19 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				if err != nil {
 					log.Errorf("%s: error stopping idle: %v", conf.Label, err)
 					_ = c.Terminate()
+					// The connection is dead, and the action has not been
+					// attempted yet: leave it to the next connection.
+					select {
+					case actionsChan <- action:
+					default:
+						log.Errorf("%s: too many pending actions, dropping %q on message UID %d", conf.Label, action.Key, action.UID)
+					}
 					break loop
+				}
+				if action.Key != ActionOpen && action.UIDValidity != inboxStatus.UidValidity {
+					log.Warnf("%s: UIDVALIDITY has changed, ignoring %q on message UID %d", conf.Label, action.Key, action.UID)
+					stopIdle = startIdle(c)
+					continue
 				}
 				switch action.Key {
 				case ActionOpen:

@@ -110,8 +110,44 @@ type testServer struct {
 	offline      atomic.Bool  // refuse new connections
 	rejectLogins atomic.Bool  // refuse any credentials
 	dials        atomic.Int32 // connection attempts, including refused ones
+	uidValidity  atomic.Uint32
 
 	mu sync.Mutex // guards the content of the mailboxes
+
+	connsMu sync.Mutex
+	conns   []*testConn
+}
+
+// testConn is a server side connection that can stop answering, as if the
+// network had silently gone away.
+type testConn struct {
+	net.Conn
+	frozen atomic.Bool
+}
+
+func (c *testConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	for err == nil && c.frozen.Load() {
+		n, err = c.Conn.Read(p)
+	}
+	return n, err
+}
+
+type testListener struct {
+	net.Listener
+	server *testServer
+}
+
+func (l testListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	c := &testConn{Conn: conn}
+	l.server.connsMu.Lock()
+	defer l.server.connsMu.Unlock()
+	l.server.conns = append(l.server.conns, c)
+	return c, nil
 }
 
 func newTestServer(t *testing.T) *testServer {
@@ -124,6 +160,7 @@ func newTestServer(t *testing.T) *testServer {
 		t.Fatal(err)
 	}
 	s := &testServer{user: user, updates: make(chan backend.Update, 64)}
+	s.uidValidity.Store(1)
 	s.memoryMailbox("INBOX").Messages = nil
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -134,7 +171,7 @@ func newTestServer(t *testing.T) *testServer {
 	s.srv = server.New(s)
 	s.srv.AllowInsecureAuth = true
 	s.srv.ErrorLog = log.New(io.Discard, "", 0)
-	go func() { _ = s.srv.Serve(listener) }()
+	go func() { _ = s.srv.Serve(testListener{listener, s}) }()
 	t.Cleanup(func() { _ = s.srv.Close() })
 	return s
 }
@@ -162,6 +199,16 @@ func (s *testServer) dial(string) (*client.Client, error) {
 func (s *testServer) goOffline() {
 	s.offline.Store(true)
 	s.srv.ForEachConn(func(c server.Conn) { _ = c.Close() })
+}
+
+// freeze makes the current connections stop answering, without closing them. New
+// connections work normally.
+func (s *testServer) freeze() {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	for _, c := range s.conns {
+		c.frozen.Store(true)
+	}
 }
 
 // openConns returns the number of connections currently open.
@@ -258,7 +305,11 @@ type testMailbox struct {
 func (m *testMailbox) Status(items []imap.StatusItem) (*imap.MailboxStatus, error) {
 	m.server.mu.Lock()
 	defer m.server.mu.Unlock()
-	return m.Mailbox.Status(items)
+	status, err := m.Mailbox.Status(items)
+	if err == nil {
+		status.UidValidity = m.server.uidValidity.Load()
+	}
+	return status, err
 }
 
 func (m *testMailbox) ListMessages(uid bool, seqSet *imap.SeqSet, items []imap.FetchItem, ch chan<- *imap.Message) error {
@@ -311,7 +362,7 @@ func startClient(t *testing.T, s *testServer, conf ProviderConfiguration, setup 
 	notifier := &fakeNotifier{}
 
 	oldDial, oldNotifier, oldDelay, oldKeepAlive := dialIMAP, getNotifier, reconnectDelay, imapKeepAlive
-	oldSeen, oldNotifications := seenStatus, notifications
+	oldIdleStop, oldSeen, oldNotifications := idleStopTimeout, seenStatus, notifications
 	dialIMAP = s.dial
 	getNotifier = func() (desktopNotifier, error) { return notifier, nil }
 	reconnectDelay = 20 * time.Millisecond
@@ -339,7 +390,7 @@ func startClient(t *testing.T, s *testServer, conf ProviderConfiguration, setup 
 			return
 		}
 		dialIMAP, getNotifier, reconnectDelay, imapKeepAlive = oldDial, oldNotifier, oldDelay, oldKeepAlive
-		seenStatus, notifications = oldSeen, oldNotifications
+		idleStopTimeout, seenStatus, notifications = oldIdleStop, oldSeen, oldNotifications
 	})
 	return notifier
 }
