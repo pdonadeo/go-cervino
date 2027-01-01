@@ -203,6 +203,7 @@ const (
 	ReconnectDelay       = 5 * time.Second
 	OAuth2FlowTimeout    = 5 * time.Minute
 	IdleStopTimeout      = 5 * time.Second
+	LogoutTimeout        = 3 * time.Second
 	TokenExpiryMargin    = 60 * time.Second
 	DefaultTokenExpiry   = 1 * time.Hour
 	LoginErrorRenotify   = 1 * time.Hour
@@ -217,6 +218,7 @@ var (
 	reconnectDelay  = ReconnectDelay
 	imapKeepAlive   = IMAPKeepAlive
 	idleStopTimeout = IdleStopTimeout
+	logoutTimeout   = LogoutTimeout
 )
 
 // debug flags set from main
@@ -708,6 +710,9 @@ func notifyNewUIDs(
 	return nil
 }
 
+// withTimeout stops waiting for fn after timeout, but cannot interrupt it: fn
+// keeps running until it returns by itself. If it is blocked on a connection,
+// the caller must close that connection when withTimeout fails.
 func withTimeout(timeout time.Duration, fn func() error) error {
 	ctxTimeout, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -727,6 +732,14 @@ func withTimeout(timeout time.Duration, fn func() error) error {
 		default:
 			return fmt.Errorf("unknown context error: %w", ctxTimeout.Err())
 		}
+	}
+}
+
+// closeConnection logs out, giving the server some time to respond, and closes
+// the connection anyway if it does not.
+func closeConnection(c *client.Client) {
+	if err := withTimeout(logoutTimeout, c.Logout); err != nil {
+		_ = c.Terminate()
 	}
 }
 
@@ -802,7 +815,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 			if strings.TrimSpace(conf.Username) == "" {
 				log.Errorf("%s: missing username: XOAUTH2 requires the full email address (e.g. user@domain)", conf.Label)
 				loginErr.notify(log, conf, fmt.Errorf("missing username: XOAUTH2 requires the full email address"))
-				_ = c.Logout()
+				closeConnection(c)
 				time.Sleep(reconnectDelay)
 				continue
 			}
@@ -813,7 +826,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 			if err != nil {
 				log.Errorf("%s: cannot get OAuth2 token: %v", conf.Label, err)
 				loginErr.notify(log, conf, fmt.Errorf("cannot get OAuth2 token: %w", err))
-				_ = c.Logout()
+				closeConnection(c)
 				time.Sleep(reconnectDelay)
 				continue
 			}
@@ -826,7 +839,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				log.Errorf("%s: OAuth2 auth failed: %v", conf.Label, err)
 				loginErr.notify(log, conf, fmt.Errorf("OAuth2 authentication rejected: %w", err))
 				log.Infof("Tip: start with --imap-trace to see the IMAP dialog.")
-				_ = c.Logout()
+				closeConnection(c)
 				time.Sleep(reconnectDelay)
 				cacheKey := conf.OAuth2.TokenURL + "|" + conf.Username + "|" + conf.Label
 				tokenCache.Lock()
@@ -838,7 +851,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 			if err = c.Login(conf.Username, conf.Password); err != nil {
 				log.Errorf("%s: login error: %v", conf.Label, err)
 				loginErr.notify(log, conf, fmt.Errorf("login rejected: %w", err))
-				_ = c.Logout()
+				closeConnection(c)
 				time.Sleep(reconnectDelay)
 				continue
 			}
@@ -860,7 +873,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 		inboxStatus, err := c.Select(conf.Mailbox, false)
 		if err != nil {
 			log.Errorf("%s: select mailbox error: %v", conf.Label, err)
-			_ = c.Logout()
+			closeConnection(c)
 			time.Sleep(reconnectDelay)
 			continue
 		}
@@ -905,11 +918,9 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				log.Infof("%s: signal received, shutting down client", conf.Label)
 				if err := stopIdle(); err != nil {
 					log.Errorf("%s: error stopping idle during shutdown: %v", conf.Label, err)
+					_ = c.Terminate()
 				}
-				// Give the server time to respond before closing
-				_ = withTimeout(3*time.Second, func() error {
-					return c.Logout()
-				})
+				closeConnection(c)
 				return
 
 			case <-c.LoggedOut():
@@ -1076,9 +1087,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				stopIdle = startIdle(c)
 			}
 		}
-		_ = withTimeout(3*time.Second, func() error {
-			return c.Logout()
-		})
+		closeConnection(c)
 		if ctx.Err() != nil {
 			return
 		}

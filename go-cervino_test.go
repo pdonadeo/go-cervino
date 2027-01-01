@@ -79,6 +79,39 @@ func TestDroppedConnectionIsNoticedImmediately(t *testing.T) {
 	waitFor(t, "a reconnection attempt", func() bool { return s.dials.Load() > dials })
 }
 
+// If the server stops answering, the connection must be closed anyway.
+func TestUnresponsiveConnectionIsClosed(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "message")
+	notifier, stop := startStoppableClient(t, s, testProvider(), func() {
+		imapKeepAlive = time.Hour
+		idleStopTimeout = 50 * time.Millisecond
+	})
+	notifier.waitShown(t, "message")
+
+	s.freeze()
+	stop()
+	waitFor(t, "the connection to be closed", func() bool { return s.openConns() == 0 })
+}
+
+func TestCloseConnectionWhenLogoutTimesOut(t *testing.T) {
+	old := logoutTimeout
+	defer func() { logoutTimeout = old }()
+	logoutTimeout = 50 * time.Millisecond
+
+	s := newTestServer(t)
+	c, err := s.dial("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Login(testUsername, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	s.freeze()
+	closeConnection(c)
+	waitFor(t, "the connection to be closed", func() bool { return s.openConns() == 0 })
+}
+
 func TestNotificationIsClosedWhenMailDisappears(t *testing.T) {
 	s := newTestServer(t)
 	s.deliver(t, "short-lived")

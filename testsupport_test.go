@@ -359,6 +359,14 @@ func testProvider() ProviderConfiguration {
 // just before the client starts, and can change the globals further.
 func startClient(t *testing.T, s *testServer, conf ProviderConfiguration, setup ...func()) *fakeNotifier {
 	t.Helper()
+	notifier, _ := startStoppableClient(t, s, conf, setup...)
+	return notifier
+}
+
+// startStoppableClient is like startClient, but also returns a function that
+// asks the client to stop before the end of the test.
+func startStoppableClient(t *testing.T, s *testServer, conf ProviderConfiguration, setup ...func()) (*fakeNotifier, context.CancelFunc) {
+	t.Helper()
 	notifier := &fakeNotifier{}
 
 	oldDial, oldNotifier, oldDelay, oldKeepAlive := dialIMAP, getNotifier, reconnectDelay, imapKeepAlive
@@ -392,5 +400,5 @@ func startClient(t *testing.T, s *testServer, conf ProviderConfiguration, setup 
 		dialIMAP, getNotifier, reconnectDelay, imapKeepAlive = oldDial, oldNotifier, oldDelay, oldKeepAlive
 		idleStopTimeout, seenStatus, notifications = oldIdleStop, oldSeen, oldNotifications
 	})
-	return notifier
+	return notifier, cancel
 }
