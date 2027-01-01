@@ -863,11 +863,6 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 			conf.Mailbox = "INBOX"
 		}
 
-		uids, err := fetchUnseenUIDs(c)
-		if err == nil && len(uids) > 0 {
-			seenStatus.markSeen(conf.Label, uids)
-		}
-
 		updates := make(chan client.Update, 1024)
 		c.Updates = updates
 		inboxStatus, err := c.Select(conf.Mailbox, false)
