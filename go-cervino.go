@@ -184,7 +184,7 @@ func (n *NotificationMap) remove(log *zap.SugaredLogger, label string, msgUID ui
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	notifier, err := SharedNotifier()
+	notifier, err := getNotifier()
 	if err != nil {
 		log.Errorf("%s: failed to initialize notifier: %v", label, err)
 		os.Exit(1)
@@ -213,6 +213,16 @@ const (
 	TokenExpiryMargin    = 60 * time.Second
 	DefaultTokenExpiry   = 1 * time.Hour
 	LoginErrorRenotify   = 1 * time.Hour
+)
+
+// Seams replaced by the tests, so that they can run against a local IMAP server
+// and a fake notifier, without waiting for the real delays. The program itself
+// never changes them.
+var (
+	dialIMAP       = func(addr string) (*client.Client, error) { return client.DialTLS(addr, nil) }
+	getNotifier    = func() (desktopNotifier, error) { return SharedNotifier() }
+	reconnectDelay = ReconnectDelay
+	imapKeepAlive  = IMAPKeepAlive
 )
 
 // debug flags set from main
@@ -533,7 +543,7 @@ func (s *loginErrorState) notify(log *zap.SugaredLogger, conf ProviderConfigurat
 	s.lastNotifiedAt = time.Now()
 	s.notified = true
 
-	notifier, err := SharedNotifier()
+	notifier, err := getNotifier()
 	if err != nil {
 		log.Errorf("%s: failed to initialize notifier: %v", conf.Label, err)
 		return
@@ -574,7 +584,7 @@ func (s *loginErrorState) clear(log *zap.SugaredLogger, conf ProviderConfigurati
 	s.notified = false
 	s.lastNotifiedAt = time.Time{}
 
-	notifier, err := SharedNotifier()
+	notifier, err := getNotifier()
 	if err != nil {
 		log.Errorf("%s: failed to initialize notifier: %v", conf.Label, err)
 		s.notificationID = 0
@@ -584,7 +594,7 @@ func (s *loginErrorState) clear(log *zap.SugaredLogger, conf ProviderConfigurati
 	log.Infof("%s: login succeeded again after a failure", conf.Label)
 }
 
-func (s *loginErrorState) closeNotification(log *zap.SugaredLogger, conf ProviderConfiguration, notifier *Notifier) {
+func (s *loginErrorState) closeNotification(log *zap.SugaredLogger, conf ProviderConfiguration, notifier desktopNotifier) {
 	if s.notificationID == 0 {
 		return
 	}
@@ -603,7 +613,7 @@ func notifyNewUIDs(
 ) {
 	var newly []uint32
 
-	notifier, err := SharedNotifier()
+	notifier, err := getNotifier()
 	if err != nil {
 		log.Errorf("%s: failed to initialize notifier: %v", providerConf.Label, err)
 		os.Exit(1)
@@ -762,7 +772,7 @@ func printMessages(log *zap.SugaredLogger, conf ProviderConfiguration, messages 
 }
 
 func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderConfiguration, imapClientConf IMAPClient) {
-	keepAlive := IMAPKeepAlive
+	keepAlive := imapKeepAlive
 	var loginErr loginErrorState
 	for {
 		select {
@@ -773,10 +783,10 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 
 		log.Debugf("Connecting to \"%s\"...", conf.Label)
 		addr := fmt.Sprintf("%s:%d", conf.Host, conf.Port)
-		c, err := client.DialTLS(addr, nil)
+		c, err := dialIMAP(addr)
 		if err != nil {
 			log.Errorf("%s: connection error: %v", conf.Label, err)
-			time.Sleep(ReconnectDelay)
+			time.Sleep(reconnectDelay)
 			continue
 		}
 
@@ -790,7 +800,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				log.Errorf("%s: missing username: XOAUTH2 requires the full email address (e.g. user@domain)", conf.Label)
 				loginErr.notify(log, conf, fmt.Errorf("missing username: XOAUTH2 requires the full email address"))
 				_ = c.Logout()
-				time.Sleep(5 * time.Second)
+				time.Sleep(reconnectDelay)
 				continue
 			}
 			tctx, cancel := context.WithTimeout(ctx, DefaultOAuth2Timeout)
@@ -801,7 +811,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				log.Errorf("%s: cannot get OAuth2 token: %v", conf.Label, err)
 				loginErr.notify(log, conf, fmt.Errorf("cannot get OAuth2 token: %w", err))
 				_ = c.Logout()
-				time.Sleep(ReconnectDelay)
+				time.Sleep(reconnectDelay)
 				continue
 			}
 			if globalDebugTokens {
@@ -814,7 +824,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				loginErr.notify(log, conf, fmt.Errorf("OAuth2 authentication rejected: %w", err))
 				log.Infof("Tip: start with --imap-trace to see the IMAP dialog.")
 				_ = c.Logout()
-				time.Sleep(ReconnectDelay)
+				time.Sleep(reconnectDelay)
 				cacheKey := conf.OAuth2.TokenURL + "|" + conf.Username + "|" + conf.Label
 				tokenCache.Lock()
 				delete(tokenCache.m, cacheKey)
@@ -826,7 +836,7 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				log.Errorf("%s: login error: %v", conf.Label, err)
 				loginErr.notify(log, conf, fmt.Errorf("login rejected: %w", err))
 				_ = c.Logout()
-				time.Sleep(ReconnectDelay)
+				time.Sleep(reconnectDelay)
 				continue
 			}
 		}
@@ -1025,13 +1035,13 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 		if ctx.Err() != nil {
 			return
 		}
-		time.Sleep(ReconnectDelay)
+		time.Sleep(reconnectDelay)
 	}
 }
 
 func tryPasswordLogin(conf ProviderConfiguration, log *zap.SugaredLogger) error {
 	addr := fmt.Sprintf("%s:%d", conf.Host, conf.Port)
-	c, err := client.DialTLS(addr, nil)
+	c, err := dialIMAP(addr)
 	if err != nil {
 		return err
 	}

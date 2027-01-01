@@ -7,6 +7,13 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
+// desktopNotifier is what the rest of the program needs from a Notifier. It
+// exists so that tests can replace the real one, which requires a session bus.
+type desktopNotifier interface {
+	ShowNotification(summary, body, icon string, actions []string, timeout int32, onAction func(action string)) (uint32, error)
+	CloseNotification(id uint32) error
+}
+
 type Notifier struct {
 	conn      *dbus.Conn
 	mu        sync.Mutex

@@ -1,0 +1,150 @@
+package main
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/emersion/go-imap"
+)
+
+func TestUnreadMailIsNotifiedAtStartup(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "already read", imap.SeenFlag)
+	s.deliver(t, "still <unread>")
+	notifier := startClient(t, s, testProvider())
+
+	n := notifier.waitShown(t, "unread")
+	if want := "New email in test"; n.summary != want {
+		t.Errorf("summary = %q, want %q", n.summary, want)
+	}
+	if want := "<b>still &lt;unread&gt;</b> from <i>Alice</i>"; n.body != want {
+		t.Errorf("body = %q, want %q", n.body, want)
+	}
+	if got := len(notifier.all()); got != 1 {
+		t.Errorf("got %d notifications, want 1", got)
+	}
+}
+
+func TestNewMailIsNotifiedOnce(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "first")
+	notifier := startClient(t, s, testProvider())
+	notifier.waitShown(t, "first")
+
+	s.deliver(t, "second")
+	notifier.waitShown(t, "second")
+	s.deliver(t, "third")
+	notifier.waitShown(t, "third")
+
+	if got := len(notifier.all()); got != 3 {
+		t.Errorf("got %d notifications, want 3", got)
+	}
+}
+
+// Mail received while disconnected must be notified on reconnection, without
+// repeating the notifications already shown.
+func TestMailReceivedWhileDisconnectedIsNotified(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "before")
+	notifier := startClient(t, s, testProvider())
+	notifier.waitShown(t, "before")
+
+	dials := s.dials.Load()
+	s.goOffline()
+	waitFor(t, "a reconnection attempt", func() bool { return s.dials.Load() > dials })
+	s.deliver(t, "meanwhile")
+	s.goOnline()
+
+	notifier.waitShown(t, "meanwhile")
+	if got := len(notifier.all()); got != 2 {
+		t.Errorf("got %d notifications, want 2", got)
+	}
+}
+
+func TestNotificationIsClosedWhenMailDisappears(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "short-lived")
+	notifier := startClient(t, s, testProvider())
+	n := notifier.waitShown(t, "short-lived")
+
+	s.expungeAll(t)
+	waitFor(t, "the notification to be closed", func() bool { return notifier.isClosed(n.id) })
+}
+
+func TestMarkAsReadAction(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "to be read")
+	notifier := startClient(t, s, testProvider())
+	n := notifier.waitShown(t, "to be read")
+
+	n.onAction(string(ActionMarkAsRead))
+	waitFor(t, "the message to be marked as read", func() bool {
+		return slices.Contains(s.messages("INBOX")[0], imap.SeenFlag)
+	})
+}
+
+func TestTrashAction(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "to be trashed")
+	notifier := startClient(t, s, testProvider())
+	n := notifier.waitShown(t, "to be trashed")
+
+	n.onAction(string(ActionTrash))
+	waitFor(t, "the message to leave INBOX", func() bool { return len(s.messages("INBOX")) == 0 })
+
+	trash := s.messages("Trash")
+	if len(trash) != 1 {
+		t.Fatalf("got %d messages in Trash, want 1", len(trash))
+	}
+	if !slices.Contains(trash[0], imap.SeenFlag) {
+		t.Errorf("trashed message flags = %v, want %s", trash[0], imap.SeenFlag)
+	}
+}
+
+// A failing login is retried continuously, but notified only once; the
+// notification goes away as soon as a login succeeds.
+func TestLoginFailureIsNotifiedOnce(t *testing.T) {
+	s := newTestServer(t)
+	s.rejectLogins.Store(true)
+	notifier := startClient(t, s, testProvider())
+
+	waitFor(t, "some login attempts", func() bool { return s.dials.Load() >= 4 })
+	shown := notifier.all()
+	if len(shown) != 1 {
+		t.Fatalf("got %d notifications, want 1", len(shown))
+	}
+	if want := "Login failed: test"; shown[0].summary != want {
+		t.Errorf("summary = %q, want %q", shown[0].summary, want)
+	}
+
+	s.rejectLogins.Store(false)
+	waitFor(t, "the notification to be closed", func() bool { return notifier.isClosed(shown[0].id) })
+}
+
+func TestSeenStatusIsPerLabel(t *testing.T) {
+	s := NewSeenStatus()
+	s.markSeen("a", []uint32{1, 2})
+	if !s.isSeen("a", 1) || !s.isSeen("a", 2) {
+		t.Error("marked UIDs are not seen")
+	}
+	if s.isSeen("a", 3) || s.isSeen("b", 1) {
+		t.Error("UIDs never marked are seen")
+	}
+}
+
+func TestWithTimeout(t *testing.T) {
+	errTest := errors.New("test")
+	if err := withTimeout(testTimeout, func() error { return errTest }); !errors.Is(err, errTest) {
+		t.Errorf("err = %v, want the error of the function", err)
+	}
+
+	release := make(chan struct{})
+	defer close(release)
+	err := withTimeout(10*time.Millisecond, func() error { <-release; return nil })
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("err = %v, want a timeout", err)
+	}
+}
