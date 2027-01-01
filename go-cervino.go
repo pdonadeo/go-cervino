@@ -188,7 +188,7 @@ func (n *NotificationMap) remove(log *zap.SugaredLogger, label string, msgUID ui
 	notifier, err := getNotifier()
 	if err != nil {
 		log.Errorf("%s: failed to initialize notifier: %v", label, err)
-		os.Exit(1)
+		return
 	}
 
 	if ntfs, ok := n.notified[label]; ok {
@@ -606,6 +606,9 @@ func (s *loginErrorState) closeNotification(log *zap.SugaredLogger, conf Provide
 	s.notificationID = 0
 }
 
+// notifyNewUIDs shows a notification for each message not seen yet. It returns an
+// error if the notifier is not available: in that case no message is marked as
+// seen, and the caller is expected to try again.
 func notifyNewUIDs(
 	log *zap.SugaredLogger,
 	providerConf ProviderConfiguration,
@@ -613,13 +616,12 @@ func notifyNewUIDs(
 	msgs []*imap.Message,
 	uidValidity uint32,
 	actionsChan chan Action,
-) {
+) error {
 	var newly []uint32
 
 	notifier, err := getNotifier()
 	if err != nil {
-		log.Errorf("%s: failed to initialize notifier: %v", providerConf.Label, err)
-		os.Exit(1)
+		return fmt.Errorf("failed to initialize notifier: %w", err)
 	}
 
 	for _, msg := range msgs {
@@ -711,6 +713,7 @@ func notifyNewUIDs(
 		seenStatus.markSeen(providerConf.Label, newly)
 	}
 	printMessages(log, providerConf, msgs)
+	return nil
 }
 
 func withTimeout(timeout time.Duration, fn func() error) error {
@@ -870,10 +873,41 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 			continue
 		}
 		printMailboxStatus(log, "Mailbox selected", conf, inboxStatus)
+
+		// notifyPending is set when there is mail that could not be notified
+		// because the notifier was not available.
+		notifyPending := false
+		notifyUnseen := func() error {
+			uids, err := fetchUnseenUIDs(c)
+			if err != nil {
+				return fmt.Errorf("search unseen error: %w", err)
+			}
+			var toFetch []uint32
+			for _, u := range uids {
+				if !seenStatus.isSeen(conf.Label, u) {
+					toFetch = append(toFetch, u)
+				}
+			}
+			msgs, err := fetchByUIDs(c, toFetch)
+			if err != nil {
+				return fmt.Errorf("fetch by uid error: %w", err)
+			}
+			err = notifyNewUIDs(log, conf, imapClientConf, msgs, inboxStatus.UidValidity, actionsChan)
+			if err != nil {
+				log.Errorf("%s: %v", conf.Label, err)
+			}
+			notifyPending = err != nil
+			return nil
+		}
+
 		stopIdle := startIdle(c)
 
 	loop:
 		for {
+			wakeUp := keepAlive
+			if notifyPending {
+				wakeUp = min(wakeUp, reconnectDelay)
+			}
 			select {
 			case <-ctx.Done():
 				log.Infof("%s: signal received, shutting down client", conf.Label)
@@ -907,23 +941,10 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				}
 				switch update := update.(type) {
 				case *client.MailboxUpdate:
-					uids, err = fetchUnseenUIDs(c)
-					if err != nil {
-						log.Errorf("%s: search unseen error: %v", conf.Label, err)
+					if err := notifyUnseen(); err != nil {
+						log.Errorf("%s: %v", conf.Label, err)
 						break loop
 					}
-					var toFetch []uint32
-					for _, u := range uids {
-						if !seenStatus.isSeen(conf.Label, u) {
-							toFetch = append(toFetch, u)
-						}
-					}
-					msgs, err := fetchByUIDs(c, toFetch)
-					if err != nil {
-						log.Errorf("%s: fetch by uid error: %v", conf.Label, err)
-						break loop
-					}
-					notifyNewUIDs(log, conf, imapClientConf, msgs, inboxStatus.UidValidity, actionsChan)
 
 				case *client.ExpungeUpdate:
 					log.Debugf("%s: expunge update: %d", conf.Label, update.SeqNum)
@@ -1047,12 +1068,18 @@ func runIMAPClient(ctx context.Context, log *zap.SugaredLogger, conf ProviderCon
 				}
 				stopIdle = startIdle(c)
 
-			case <-time.After(keepAlive):
+			case <-time.After(wakeUp):
 				err := stopIdle()
 				if err != nil {
 					log.Errorf("%s: error stopping idle: %v", conf.Label, err)
 					_ = c.Terminate()
 					break loop
+				}
+				if notifyPending {
+					if err := notifyUnseen(); err != nil {
+						log.Errorf("%s: %v", conf.Label, err)
+						break loop
+					}
 				}
 				stopIdle = startIdle(c)
 			}

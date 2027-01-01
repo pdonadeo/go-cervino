@@ -4,10 +4,12 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/emersion/go-imap"
+	"go.uber.org/zap/zaptest"
 )
 
 func TestUnreadMailIsNotifiedAtStartup(t *testing.T) {
@@ -214,6 +216,39 @@ func TestSelectFailureIsRetriedAfterADelay(t *testing.T) {
 	if got := s.openConns(); got > 2 {
 		t.Errorf("%d connections are still open", got)
 	}
+}
+
+// If the notifier is not available yet, mail must be notified as soon as it is,
+// without waiting for other mail to arrive.
+func TestMailIsNotifiedOnceNotifierIsAvailable(t *testing.T) {
+	s := newTestServer(t)
+	s.deliver(t, "early")
+	var attempts atomic.Int32
+	notifier := startClient(t, s, testProvider(), func() {
+		imapKeepAlive = time.Hour
+		available := getNotifier
+		getNotifier = func() (desktopNotifier, error) {
+			if attempts.Add(1) <= 3 {
+				return nil, errors.New("no session bus")
+			}
+			return available()
+		}
+	})
+
+	notifier.waitShown(t, "early")
+	if got := s.dials.Load(); got != 1 {
+		t.Errorf("got %d connections, want 1", got)
+	}
+}
+
+func TestRemoveNotificationWithoutNotifier(t *testing.T) {
+	old := getNotifier
+	defer func() { getNotifier = old }()
+	getNotifier = func() (desktopNotifier, error) { return nil, errors.New("no session bus") }
+
+	n := NewNotifications()
+	n.add("test", 1, 42)
+	n.remove(zaptest.NewLogger(t).Sugar(), "test", 1) // must not exit
 }
 
 func TestSeenStatusIsPerLabel(t *testing.T) {
